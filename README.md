@@ -41,7 +41,7 @@ Local search and filters never go online. LVLNet 2.0 mode downloads the level li
 
 ## Known issue
 
-With very large local libraries (about 2000 levels or more) the Local levels tab can make the game lag. A fix is being worked on.
+With very large local libraries (about 2000 levels or more) the Local levels tab can make the game lag. 1.2.5 (this branch, not yet tested in game) fixes the main cause: the level index no longer allocates a new 8 MB decoder per level and no longer re-reads unreadable level files on every open.
 
 ## Build from source
 

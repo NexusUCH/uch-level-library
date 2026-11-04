@@ -1,0 +1,9 @@
+﻿{
+  "id": "com.nexus.uch.levellibrary",
+  "name": "Level Library",
+  "version": "1.2.4",
+  "revision": 1,
+  "author": "nexus",
+  "description": "",
+  "dependencies": {}
+}

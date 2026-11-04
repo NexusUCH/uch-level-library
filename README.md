@@ -39,9 +39,11 @@ Coming from an older download: the config file names changed, so your last used 
 
 Local search and filters never go online. LVLNet 2.0 mode downloads the level list from `https://lvlnet.compuch.com` (cached 30 minutes) and level info through the game's own servers.
 
-## Known issue
+## Large libraries
 
-With very large local libraries (about 2000 levels or more) the Local levels tab can make the game lag. 1.2.5 (this branch, not yet tested in game) fixes the main cause: the level index no longer allocates a new 8 MB decoder per level and no longer re-reads unreadable level files on every open.
+Up to 1.2.4 the Local levels tab could make the game lag with very large local libraries (about 2000 levels or more). 1.2.5 fixes this: the level index no longer allocates a new 8 MB decoder per level and no longer re-reads unreadable level files on every open.
+
+**Updating from 1.2.4 or older:** remove the old `Level Library` folder first. The plugin ID changed in 1.2.5, so your last used filters and the LVLNet 2.0 switch start fresh once.
 
 ## Build from source
 

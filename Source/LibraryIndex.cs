@@ -12,22 +12,27 @@ namespace UCHLevelLibrary
         public long Size;
         public long WriteTicks;     // UTC
         public string Scene = "";   // levelSceneName, e.g. "BlankLevel"
-        public int Blocks = -1;     // number of <block> elements, -1 = unknown
+        public int Blocks = -1;     // number of <block> elements, -1 = unknown, -2 = file could not be parsed
         public int Mods = -1;       // 1 = any modifier set, 0 = none, -1 = unknown
         public long CreatedTicks;   // UTC file creation time (kept across renames)
         public int Id;              // level number (see LibraryIndex.ComputeIds), 0 = not assigned
     }
 
-    // Indexes the local snapshots folder off the main thread (file stat + LZMA decompress + string scan).
+    // Indexes the local snapshots folder off the main thread (file stat + LZMA decompress + byte scan).
     // The main thread only reads results under a short lock when the user changes a filter.
     internal static class LibraryIndex
     {
+        internal const int ParseFailed = -2;
+
         private static readonly object Lock = new object();
+        private static readonly object RequestLock = new object();
         private static readonly char[] TabSep = { '\t' };
         private static readonly Dictionary<string, LevelMeta> Metas = new Dictionary<string, LevelMeta>(StringComparer.Ordinal);
         private static string _cachePath;
         private static bool _cacheLoaded;
-        private static Thread _thread;
+        private static bool _running;
+        private static List<string> _pendingNames;
+        private static string _pendingFolder;
         private static volatile bool _finished;
         private static volatile bool _dirty;
 
@@ -39,15 +44,40 @@ namespace UCHLevelLibrary
         }
 
         // Called on the main thread with the game's list of filenames (without ".snapshot").
+        // A request during a running scan is remembered (latest list wins) and runs once the current scan ends,
+        // so levels saved meanwhile still get indexed.
         internal static void Request(List<string> names, string folder)
         {
-            if (_thread != null && _thread.IsAlive) return;
             List<string> copy = new List<string>(names);
-            _thread = new Thread(() => Scan(copy, folder));
-            _thread.IsBackground = true;
-            _thread.Priority = ThreadPriority.BelowNormal;
-            _thread.Name = "LevelLibraryIndex";
-            _thread.Start();
+            lock (RequestLock)
+            {
+                if (_running) { _pendingNames = copy; _pendingFolder = folder; return; }
+                _running = true;
+            }
+            Thread t = new Thread(() => Worker(copy, folder));
+            t.IsBackground = true;
+            t.Priority = ThreadPriority.BelowNormal;
+            t.Name = "LevelLibraryIndex";
+            try { t.Start(); }
+            catch { lock (RequestLock) { _running = false; } throw; }
+        }
+
+        private static void Worker(List<string> names, string folder)
+        {
+            while (true)
+            {
+                // Signal the main thread only when something it shows changed (metas, IDs, first cache load).
+                try { if (Scan(names, folder)) _finished = true; }
+                catch { _finished = true; }
+                lock (RequestLock)
+                {
+                    if (_pendingNames == null) { _running = false; return; }
+                    names = _pendingNames;
+                    folder = _pendingFolder;
+                    _pendingNames = null;
+                    _pendingFolder = null;
+                }
+            }
         }
 
         // Main thread: consume the "scan finished" signal once.
@@ -92,12 +122,15 @@ namespace UCHLevelLibrary
             return list;
         }
 
-        private static void Scan(List<string> names, string folder)
+        // One pass over names. Returns true when anything the main thread shows may have changed.
+        private static bool Scan(List<string> names, string folder)
         {
+            bool visibleChange = false;
             try
             {
-                if (!_cacheLoaded) { LoadCache(); LoadIds(); _cacheLoaded = true; }
-                int changed = 0;
+                if (!_cacheLoaded) { LoadCache(); LoadIds(); _cacheLoaded = true; visibleChange = true; }
+                int changed = 0, seen = 0;
+                SnapshotReader reader = new SnapshotReader();
                 for (int i = 0; i < names.Count; i++)
                 {
                     string name = names[i];
@@ -105,9 +138,11 @@ namespace UCHLevelLibrary
                     FileInfo fi;
                     try { fi = new FileInfo(path); if (!fi.Exists) continue; }
                     catch { continue; }
+                    seen++;
                     long size = fi.Length, ticks = fi.LastWriteTimeUtc.Ticks, created = fi.CreationTimeUtc.Ticks;
                     LevelMeta old = Get(name);
-                    if (old != null && old.Size == size && old.WriteTicks == ticks && old.Blocks >= 0)
+                    // Cached: parsed before, or known to be unparsable, and the file is unchanged.
+                    if (old != null && old.Size == size && old.WriteTicks == ticks && (old.Blocks >= 0 || old.Blocks == ParseFailed))
                     {
                         if (old.CreatedTicks != created) { old.CreatedTicks = created; changed++; }
                         continue;
@@ -116,19 +151,52 @@ namespace UCHLevelLibrary
                     m.Size = size;
                     m.WriteTicks = ticks;
                     m.CreatedTicks = created;
-                    try { ParseSnapshot(File.ReadAllBytes(path), m); }
-                    catch { }
+                    // A read error (file busy while the game writes it) stays "unknown" and is retried next time;
+                    // a file that reads but does not decode/parse is marked so it is not decompressed again.
+                    if (reader.Read(path)) reader.Parse(m);
                     lock (Lock) { Metas[name] = m; }
                     changed++;
                 }
-                ComputeIds(names);
-                if (changed > 0) { _dirty = true; SaveCache(); }
+                // Prune only when the folder is clearly readable (never wipe the cache because it was briefly unreachable).
+                int pruned = 0;
+                if ((seen > 0 || names.Count == 0) && Directory.Exists(folder)) pruned = PruneMissing(names, folder);
+                bool idsChanged = ComputeIds(names);
+                if (changed > 0 || pruned > 0) { _dirty = true; SaveCache(); }
+                if (changed > 0 || pruned > 0 || idsChanged) visibleChange = true;
             }
             catch (Exception e)
             {
                 LevelLibraryPlugin.LogWarning("Index scan failed: " + e.Message);
+                visibleChange = true;
             }
-            _finished = true;
+            return visibleChange;
+        }
+
+        // Drops cache entries whose snapshot file no longer exists. The game's list can be type-filtered
+        // (.c / .v only), so a name missing from the list is checked on disk, never dropped just for that.
+        private static int PruneMissing(List<string> names, string folder)
+        {
+            HashSet<string> listed = new HashSet<string>(names, StringComparer.Ordinal);
+            List<string> candidates = new List<string>();
+            lock (Lock)
+            {
+                foreach (KeyValuePair<string, LevelMeta> kv in Metas)
+                    if (!listed.Contains(kv.Key)) candidates.Add(kv.Key);
+            }
+            List<string> gone = new List<string>();
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                bool exists;
+                try { exists = File.Exists(Path.Combine(folder, candidates[i] + ".snapshot")); }
+                catch { exists = true; }
+                if (!exists) gone.Add(candidates[i]);
+            }
+            if (gone.Count == 0) return 0;
+            lock (Lock)
+            {
+                for (int i = 0; i < gone.Count; i++) Metas.Remove(gone[i]);
+            }
+            return gone.Count;
         }
 
         // Level IDs. UCH names a new save "<Stage>.<player>.<N>" with N from the local player's per-stage counter.
@@ -136,82 +204,137 @@ namespace UCHLevelLibrary
         //  2. A level that already got an ID keeps it (stored by file creation time, which survives renames).
         //  3. Everything else (renamed / downloaded) gets the first free number after the levels of its stage
         //     created before it.
+        // The data is copied under a short lock, computed without it (the main thread's Filter needs the lock),
+        // and the IDs are written back under a short lock. Same result as computing under the lock.
         private static readonly Dictionary<long, int> SavedIds = new Dictionary<long, int>();
         private static bool _idsDirty;
 
-        private static void ComputeIds(List<string> names)
+        // Returns true if any level's ID changed.
+        private static bool ComputeIds(List<string> names)
         {
-            Dictionary<string, List<string>> byStage = new Dictionary<string, List<string>>(StringComparer.Ordinal);
-            Dictionary<string, int> playerCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            // Snapshot: per listed name (duplicates kept, list order) its meta, stage and creation time.
+            int n = names.Count;
+            string[] snapNames = new string[n];
+            LevelMeta[] snapMetas = new LevelMeta[n];
+            string[] snapStages = new string[n];
+            long[] snapCreated = new long[n];
+            int count = 0;
             lock (Lock)
             {
-                for (int i = 0; i < names.Count; i++)
+                for (int i = 0; i < n; i++)
                 {
                     LevelMeta m;
                     if (!Metas.TryGetValue(names[i], out m)) continue;
-                    string stage = m.Scene ?? "";
-                    List<string> list;
-                    if (!byStage.TryGetValue(stage, out list)) { list = new List<string>(); byStage[stage] = list; }
-                    list.Add(names[i]);
-                    string player;
-                    if (DefaultNumber(names[i], out player) > 0)
-                    {
-                        int c;
-                        playerCounts.TryGetValue(player, out c);
-                        playerCounts[player] = c + 1;
-                    }
+                    snapNames[count] = names[i];
+                    snapMetas[count] = m;
+                    snapStages[count] = m.Scene ?? "";
+                    snapCreated[count] = m.CreatedTicks;
+                    count++;
                 }
-                string owner = null;
-                int best = 0;
-                foreach (KeyValuePair<string, int> kv in playerCounts)
-                    if (kv.Value > best) { best = kv.Value; owner = kv.Key; }
+            }
 
-                foreach (KeyValuePair<string, List<string>> kv in byStage)
+            Dictionary<string, List<int>> byStage = new Dictionary<string, List<int>>(StringComparer.Ordinal);
+            Dictionary<string, int> playerCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+            int[] defNumber = new int[count];
+            string[] defPlayer = new string[count];
+            for (int i = 0; i < count; i++)
+            {
+                List<int> list;
+                if (!byStage.TryGetValue(snapStages[i], out list)) { list = new List<int>(); byStage[snapStages[i]] = list; }
+                list.Add(i);
+                string player;
+                defNumber[i] = DefaultNumber(snapNames[i], out player);
+                defPlayer[i] = player;
+                if (defNumber[i] > 0)
                 {
-                    List<string> list = kv.Value;
-                    list.Sort((a, b) =>
+                    int c;
+                    playerCounts.TryGetValue(player, out c);
+                    playerCounts[player] = c + 1;
+                }
+            }
+            string owner = null;
+            int best = 0;
+            foreach (KeyValuePair<string, int> kv in playerCounts)
+                if (kv.Value > best) { best = kv.Value; owner = kv.Key; }
+
+            // IDs in the order they are assigned (a name listed twice is assigned twice; the last one wins, as before).
+            int[] orderK = new int[count];
+            int[] orderId = new int[count];
+            int assigned = 0;
+            // SavedIds keys touched in this pass with their value before it (missing = not present before).
+            Dictionary<long, int> before = new Dictionary<long, int>();
+            HashSet<long> wasMissing = new HashSet<long>();
+            // Iterate stages in the dictionary's enumeration order, same as the previous implementation.
+            foreach (KeyValuePair<string, List<int>> kv in byStage)
+            {
+                List<int> list = kv.Value;
+                list.Sort((a, b) =>
+                {
+                    int c = snapCreated[a].CompareTo(snapCreated[b]);
+                    return c != 0 ? c : string.CompareOrdinal(snapNames[a], snapNames[b]);
+                });
+                int[] ids = new int[list.Count];
+                HashSet<int> used = new HashSet<int>();
+                for (int i = 0; i < list.Count; i++)
+                {
+                    int k = list[i];
+                    int num = defNumber[k];
+                    if (num > 0 && defPlayer[k] == owner && used.Add(num)) ids[i] = num;
+                }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (ids[i] != 0) continue;
+                    long created = snapCreated[list[i]];
+                    int saved;
+                    if (created != 0 && SavedIds.TryGetValue(created, out saved) && used.Add(saved)) ids[i] = saved;
+                }
+                int lo = 0;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (ids[i] == 0)
                     {
-                        int c = Metas[a].CreatedTicks.CompareTo(Metas[b].CreatedTicks);
-                        return c != 0 ? c : string.CompareOrdinal(a, b);
-                    });
-                    int[] ids = new int[list.Count];
-                    HashSet<int> used = new HashSet<int>();
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        string player;
-                        int n = DefaultNumber(list[i], out player);
-                        if (n > 0 && player == owner && used.Add(n)) ids[i] = n;
+                        int num = lo + 1;
+                        while (used.Contains(num)) num++;
+                        used.Add(num);
+                        ids[i] = num;
                     }
-                    for (int i = 0; i < list.Count; i++)
+                    if (ids[i] > lo) lo = ids[i];
+                    int k = list[i];
+                    orderK[assigned] = k;
+                    orderId[assigned] = ids[i];
+                    assigned++;
+                    long created = snapCreated[k];
+                    int prev;
+                    bool had = SavedIds.TryGetValue(created, out prev);
+                    if (created != 0 && (!had || prev != ids[i]))
                     {
-                        if (ids[i] != 0) continue;
-                        long created = Metas[list[i]].CreatedTicks;
-                        int saved;
-                        if (created != 0 && SavedIds.TryGetValue(created, out saved) && used.Add(saved)) ids[i] = saved;
-                    }
-                    int lo = 0;
-                    for (int i = 0; i < list.Count; i++)
-                    {
-                        if (ids[i] == 0)
+                        if (!before.ContainsKey(created) && !wasMissing.Contains(created))
                         {
-                            int n = lo + 1;
-                            while (used.Contains(n)) n++;
-                            used.Add(n);
-                            ids[i] = n;
+                            if (had) before[created] = prev; else wasMissing.Add(created);
                         }
-                        if (ids[i] > lo) lo = ids[i];
-                        LevelMeta m = Metas[list[i]];
-                        m.Id = ids[i];
-                        int prev;
-                        if (m.CreatedTicks != 0 && (!SavedIds.TryGetValue(m.CreatedTicks, out prev) || prev != ids[i]))
-                        {
-                            SavedIds[m.CreatedTicks] = ids[i];
-                            _idsDirty = true;
-                        }
+                        SavedIds[created] = ids[i];
                     }
                 }
             }
+
+            bool idChanged = false;
+            lock (Lock)
+            {
+                for (int i = 0; i < assigned; i++)
+                {
+                    LevelMeta m = snapMetas[orderK[i]];
+                    if (m.Id != orderId[i]) { m.Id = orderId[i]; idChanged = true; }
+                }
+            }
+
+            // Only rewrite the IDs file when the stored map really differs after this pass (two levels with the
+            // same creation time would otherwise flip the value back and forth and rewrite the file every scan).
+            if (wasMissing.Count > 0) _idsDirty = true;
+            if (!_idsDirty)
+                foreach (KeyValuePair<long, int> kv in before)
+                    if (SavedIds[kv.Key] != kv.Value) { _idsDirty = true; break; }
             if (_idsDirty) SaveIds();
+            return idChanged;
         }
 
         // "Blank Level.Nexus.108.c" -> 108 (player "Nexus"); 0 if not a game-default "<Stage>.<player>.<N>" name.
@@ -256,6 +379,7 @@ namespace UCHLevelLibrary
             catch (Exception e) { LevelLibraryPlugin.LogWarning("Level IDs unreadable: " + e.Message); }
         }
 
+        // Scan thread only (SavedIds is never touched by the main thread).
         private static void SaveIds()
         {
             string p = IdsPath;
@@ -263,10 +387,7 @@ namespace UCHLevelLibrary
             try
             {
                 StringBuilder sb = new StringBuilder();
-                lock (Lock)
-                {
-                    foreach (KeyValuePair<long, int> kv in SavedIds) sb.Append(kv.Key).Append('\t').Append(kv.Value).Append('\n');
-                }
+                foreach (KeyValuePair<long, int> kv in SavedIds) sb.Append(kv.Key).Append('\t').Append(kv.Value).Append('\n');
                 Directory.CreateDirectory(Path.GetDirectoryName(p));
                 File.WriteAllText(p + ".tmp", sb.ToString(), Encoding.UTF8);
                 if (File.Exists(p)) File.Delete(p);
@@ -276,49 +397,160 @@ namespace UCHLevelLibrary
             catch (Exception e) { LevelLibraryPlugin.LogWarning("Level IDs not saved: " + e.Message); }
         }
 
-        private static void ParseSnapshot(byte[] raw, LevelMeta m)
+        // Reads and decodes snapshots with buffers that live for one scan: one LZMA decoder (its 8 MB window is
+        // allocated once instead of once per file), one input buffer and one output stream. The XML is scanned
+        // as bytes; only the stage name is turned into a string.
+        private sealed class SnapshotReader
         {
-            byte[] xmlBytes = SevenZip.Compression.LZMA.SevenZipHelper.Decompress(raw);
-            string x = Encoding.UTF8.GetString(xmlBytes);
-            m.Scene = Attr(x, 0, "levelSceneName");
-            int blocks = 0, p = 0;
-            while ((p = x.IndexOf("<block ", p, StringComparison.Ordinal)) >= 0) { blocks++; p += 7; }
-            m.Blocks = blocks;
-            m.Mods = 0;
-            int ms = x.IndexOf("<mods ", StringComparison.Ordinal);
-            if (ms >= 0)
+            private SevenZip.Compression.LZMA.Decoder _decoder;
+            private byte[] _in = new byte[64 * 1024];
+            private int _inLength;
+            private MemoryStream _out = new MemoryStream(256 * 1024);
+            private readonly byte[] _props = new byte[5];
+            private const long MaxXmlBytes = 256L * 1024 * 1024;
+
+            // False if the file could not be read (left "unknown", retried on the next scan).
+            internal bool Read(string path)
             {
-                int me = x.IndexOf("/>", ms, StringComparison.Ordinal);
-                if (me < 0) me = x.IndexOf('>', ms);
-                if (me > ms && HasActiveModifier(x, ms + 6, me)) m.Mods = 1;
+                try
+                {
+                    // FileShare.Read like File.ReadAllBytes: a file the game is still writing fails here and is retried.
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096))
+                    {
+                        long len = fs.Length;
+                        if (len > int.MaxValue) return false;
+                        if (_in.Length < len) _in = new byte[(int)len];
+                        int total = 0;
+                        while (total < len)
+                        {
+                            int r = fs.Read(_in, total, (int)len - total);
+                            if (r <= 0) break;
+                            total += r;
+                        }
+                        _inLength = total;
+                    }
+                    return true;
+                }
+                catch { return false; }
+            }
+
+            // Decodes the last read file and fills m; on any decode/parse error m is marked ParseFailed.
+            internal void Parse(LevelMeta m)
+            {
+                try
+                {
+                    Decompress();
+                    ParseXml(_out.GetBuffer(), (int)_out.Length, m);
+                }
+                catch
+                {
+                    // The decoder may hold a half-flushed window after an error: start the next file with a fresh one.
+                    _decoder = null;
+                    m.Scene = "";
+                    m.Blocks = ParseFailed;
+                    m.Mods = -1;
+                }
+                // Do not keep an unusually large output buffer alive for the rest of the scan.
+                if (_out.Capacity > 16 * 1024 * 1024) _out = new MemoryStream(256 * 1024);
+                else _out.SetLength(0);
+            }
+
+            // Same steps as SevenZip.Compression.LZMA.SevenZipHelper.Decompress, with reused decoder and streams.
+            private void Decompress()
+            {
+                MemoryStream input = new MemoryStream(_in, 0, _inLength, false);
+                if (input.Read(_props, 0, 5) != 5) throw new Exception("input .lzma is too short");
+                long outSize = 0L;
+                for (int i = 0; i < 8; i++)
+                {
+                    int b = input.ReadByte();
+                    if (b < 0) throw new Exception("Can't Read 1");
+                    outSize |= (long)((ulong)(byte)b << 8 * i);
+                }
+                // A damaged header can claim an absurd size; real snapshots are far below this.
+                if (outSize < 0 || outSize > MaxXmlBytes) throw new Exception("implausible snapshot size");
+                if (_decoder == null) _decoder = new SevenZip.Compression.LZMA.Decoder();
+                _decoder.SetDecoderProperties(_props);
+                _out.SetLength(0);
+                long inSize = input.Length - input.Position;
+                _decoder.Code(input, _out, inSize, outSize, null);
             }
         }
 
-        // Any attribute in <mods ...> whose value is not "0"/"False" means a modifier is on.
-        private static bool HasActiveModifier(string x, int start, int end)
+        private static readonly byte[] SceneKey = Encoding.ASCII.GetBytes("levelSceneName=\"");
+        private static readonly byte[] BlockKey = Encoding.ASCII.GetBytes("<block ");
+        private static readonly byte[] ModsKey = Encoding.ASCII.GetBytes("<mods ");
+        private static readonly byte[] CloseKey = Encoding.ASCII.GetBytes("/>");
+
+        // Byte-level equivalent of the former string scan over Encoding.UTF8.GetString(xml): all markers are ASCII,
+        // and ASCII bytes never occur inside UTF-8 multi-byte sequences, so positions and matches are the same.
+        internal static void ParseXml(byte[] x, int len, LevelMeta m)
+        {
+            m.Scene = "";
+            int a = IndexOf(x, len, SceneKey, 0);
+            if (a >= 0)
+            {
+                a += SceneKey.Length;
+                int b = IndexOfByte(x, len, (byte)'"', a);
+                if (b > a) m.Scene = Encoding.UTF8.GetString(x, a, b - a);
+            }
+            int blocks = 0, p = 0;
+            while ((p = IndexOf(x, len, BlockKey, p)) >= 0) { blocks++; p += BlockKey.Length; }
+            m.Blocks = blocks;
+            m.Mods = 0;
+            int ms = IndexOf(x, len, ModsKey, 0);
+            if (ms >= 0)
+            {
+                int me = IndexOf(x, len, CloseKey, ms);
+                if (me < 0) me = IndexOfByte(x, len, (byte)'>', ms);
+                if (me > ms && HasActiveModifier(x, len, ms + 6, me)) m.Mods = 1;
+            }
+        }
+
+        // Any attribute in <mods ...> whose value is not "0"/"False"/"false"/empty means a modifier is on.
+        private static bool HasActiveModifier(byte[] x, int len, int start, int end)
         {
             int p = start;
             while (p < end)
             {
-                int q1 = x.IndexOf('"', p);
+                int q1 = IndexOfByte(x, len, (byte)'"', p);
                 if (q1 < 0 || q1 >= end) break;
-                int q2 = x.IndexOf('"', q1 + 1);
+                int q2 = IndexOfByte(x, len, (byte)'"', q1 + 1);
                 if (q2 < 0 || q2 > end) break;
-                string v = x.Substring(q1 + 1, q2 - q1 - 1);
-                if (v != "0" && v != "False" && v != "false" && v.Length > 0) return true;
+                int vs = q1 + 1, vl = q2 - q1 - 1;
+                if (vl > 0 && !Equals(x, vs, vl, "0") && !Equals(x, vs, vl, "False") && !Equals(x, vs, vl, "false")) return true;
                 p = q2 + 1;
             }
             return false;
         }
 
-        private static string Attr(string x, int from, string attr)
+        private static bool Equals(byte[] x, int start, int length, string ascii)
         {
-            string key = attr + "=\"";
-            int a = x.IndexOf(key, from, StringComparison.Ordinal);
-            if (a < 0) return "";
-            a += key.Length;
-            int b = x.IndexOf('"', a);
-            return b > a ? x.Substring(a, b - a) : "";
+            if (length != ascii.Length) return false;
+            for (int i = 0; i < length; i++) if (x[start + i] != (byte)ascii[i]) return false;
+            return true;
+        }
+
+        private static int IndexOfByte(byte[] x, int len, byte v, int from)
+        {
+            if (from < 0) from = 0;
+            if (from >= len) return -1;
+            int i = Array.IndexOf(x, v, from, len - from);
+            return i;
+        }
+
+        private static int IndexOf(byte[] x, int len, byte[] key, int from)
+        {
+            int last = len - key.Length;
+            byte first = key[0];
+            for (int i = from < 0 ? 0 : from; i <= last; i++)
+            {
+                if (x[i] != first) continue;
+                int j = 1;
+                while (j < key.Length && x[i + j] == key[j]) j++;
+                if (j == key.Length) return i;
+            }
+            return -1;
         }
 
         private static void LoadCache()

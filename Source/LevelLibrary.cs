@@ -21,7 +21,7 @@ namespace UCHLevelLibrary
         public const string PluginGuid = "com.nexus.uch.levellibrary";   // never change after release
         public const string PluginName = "Level Library";
         // Public 1.2.0 follows the LVLNet 2.0 release (1.1.0); name/DLL remain unchanged.
-        public const string PluginVersion = "1.2.4";
+        public const string PluginVersion = "1.2.5";
 
         internal static LevelLibraryPlugin Instance;
         // Remembered filter state lives in its own file (<guid>.state.cfg), so it never shows up in Barnyard's menu.
@@ -262,6 +262,8 @@ namespace UCHLevelLibrary
             }
 
             List<int> keep = new List<int>(n);
+            // Display name per level (file name without ".c"/".v"), built once here and reused as the name-sort key.
+            string[] display = new string[n];
             for (int i = 0; i < n; i++)
             {
                 string file = master[i];
@@ -270,6 +272,7 @@ namespace UCHLevelLibrary
                 if (type == 1 && !isC) continue;
                 if (type == 2 && !isV) continue;
                 string name = (isC || isV) ? file.Substring(0, file.Length - 2) : file;
+                display[i] = name;
                 if (!MatchesSearch(name, include, exclude)) continue;
                 LevelMeta m = metas[i];
                 if (number >= 0 && (m != null && m.Id > 0 ? m.Id : LastNumber(name)) != number) continue;
@@ -284,7 +287,7 @@ namespace UCHLevelLibrary
                 keep.Add(i);
             }
 
-            keep.Sort(MakeComparison(sort, master, metas));
+            keep.Sort(MakeComparison(sort, display, metas));
 
             List<string> result = new List<string>(keep.Count);
             for (int i = 0; i < keep.Count; i++) result.Add(master[keep[i]]);
@@ -293,14 +296,15 @@ namespace UCHLevelLibrary
 
         // Sort options: 0 newest, 1 oldest (file save time; unindexed levels keep the game's order at the end),
         // 2 name A-Z, 3 name Z-A.
-        private static Comparison<int> MakeComparison(int sort, List<string> master, LevelMeta[] metas)
+        // display[i] = master[i] without ".c"/".v" for every kept index (precomputed, no strings allocated while sorting).
+        private static Comparison<int> MakeComparison(int sort, string[] display, LevelMeta[] metas)
         {
             if (sort == 2 || sort == 3)
             {
                 int dir = sort == 2 ? 1 : -1;
                 return (a, b) =>
                 {
-                    int c = string.Compare(Display(master[a]), Display(master[b]), StringComparison.OrdinalIgnoreCase);
+                    int c = string.Compare(display[a], display[b], StringComparison.OrdinalIgnoreCase);
                     return c != 0 ? c * dir : a.CompareTo(b);
                 };
             }
@@ -325,13 +329,6 @@ namespace UCHLevelLibrary
             while (start > 0 && char.IsDigit(name[start - 1])) start--;
             long v;
             return long.TryParse(name.Substring(start, end - start + 1), out v) ? v : -1;
-        }
-
-        private static string Display(string file)
-        {
-            if (file.EndsWith(".c", StringComparison.Ordinal) || file.EndsWith(".v", StringComparison.Ordinal))
-                return file.Substring(0, file.Length - 2);
-            return file;
         }
 
         private static void SplitSearch(string s, out string[] include, out string[] exclude)

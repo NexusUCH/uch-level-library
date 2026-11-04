@@ -1,11 +1,11 @@
-﻿# UCH Level Library 1.2.4
+﻿# UCH Level Library 1.2.5
 
 Search, filter and sort for your local levels on the treehouse computer in Ultimate Chicken Horse, plus an optional **LVLNet 2.0** view of LevelNET. Requires **BepInEx 5**; Harmony is already included with BepInEx.
 
 ## Install
 
 1. Close UCH.
-2. Download `LevelLibrary-1.2.4.zip` from [Releases](../../releases) and unzip it.
+2. Download `LevelLibrary-1.2.5.zip` from [Releases](../../releases) and unzip it.
 3. Put the `Level Library` folder into `BepInEx/plugins/`.
 
 Delete the folder to uninstall.

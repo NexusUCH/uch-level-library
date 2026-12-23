@@ -2,6 +2,15 @@
 
 Search, filter and sort for your local levels on the treehouse computer in Ultimate Chicken Horse, plus an optional **LVLNet 2.0** view of LevelNET. Requires **BepInEx 5**; Harmony is already included with BepInEx.
 
+## Which version do I need?
+
+| Your setup | Version | Where |
+|---|---|---|
+| BepInEx 5 without Barnyard | 1.2.5 | This page. |
+| Barnyard client ([compuch.gg](https://compuch.gg)) | 1.3.0 | [`barnyard/`](barnyard/README.md). Switches on Barnyard's Mods page. |
+
+Use only one of them. Each needs its own setup: Barnyard does not load the plain version, and the Barnyard version does not load without Barnyard. Both have the same features: local level search, the LVLNet 2.0 view, and Random 4 / Revert for the host.
+
 ## Install
 
 1. Close UCH.
